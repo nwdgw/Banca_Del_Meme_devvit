@@ -377,10 +377,14 @@ export async function saveTelegramPost(
   tid: string | null
 ): Promise<void> {
   await redis.hSet(KEYS.tgPosts, { [rid]: tid ?? '' });
-  await redis.zAdd(KEYS.tgPostsOrder, {
-    member: rid,
-    score: Math.floor(Date.now() / 1000),
-  });
+  if (tid) {
+    await redis.zAdd(KEYS.tgPostsOrder, {
+      member: rid,
+      score: Math.floor(Date.now() / 1000),
+    });
+  } else {
+    await redis.zRem(KEYS.tgPostsOrder, [rid]);
+  }
 }
 
 export async function getTelegramPost(rid: string): Promise<string | null> {
@@ -390,7 +394,7 @@ export async function getTelegramPost(rid: string): Promise<string | null> {
 }
 
 export async function getLatestTelegramPosts(
-  limit = 4
+  limit = 8
 ): Promise<Array<{ rid: string; tid: string }>> {
   const rows = await redis.zRange(KEYS.tgPostsOrder, 0, limit - 1, {
     by: 'rank',

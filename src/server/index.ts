@@ -11,7 +11,9 @@ import type {
   FormRequest,
   MenuItemRequest,
   OnCommentCreateRequest,
+  OnModActionRequest,
   OnPostCreateRequest,
+  OnPostDeleteRequest,
   TriggerResponse,
   UiResponse,
 } from '@devvit/web/shared';
@@ -20,7 +22,11 @@ import { handlePostCreate } from './submitter.js';
 import { handleCommentCreate } from './comment_worker.js';
 import { processMatureInvestments } from './calculator.js';
 import { processMatureBuyables } from './buyabler.js';
-import { cleanRemovedTelegram } from './telegram.js';
+import {
+  cleanRemovedTelegram,
+  handleModAction,
+  handlePostDelete,
+} from './telegram.js';
 import { updateLeaderboard } from './leaderboard.js';
 import { collectTaxes } from './taxes.js';
 import { exportSeasonLeaderboard, resetAllSeason } from './new_season.js';
@@ -72,6 +78,24 @@ const server = createServer(async (req, res) => {
         const cfg = await getBotConfig();
         await ensureDeployDate(redis);
         await handlePostCreate(event, cfg);
+        const resp: TriggerResponse = {};
+        sendJson(res, 200, resp);
+        return;
+      }
+
+      case '/internal/triggers/on-post-delete': {
+        const event = await readJsonBody<OnPostDeleteRequest>(req);
+        const cfg = await getBotConfig();
+        await handlePostDelete(event, cfg);
+        const resp: TriggerResponse = {};
+        sendJson(res, 200, resp);
+        return;
+      }
+
+      case '/internal/triggers/on-mod-action': {
+        const event = await readJsonBody<OnModActionRequest>(req);
+        const cfg = await getBotConfig();
+        await handleModAction(event, cfg);
         const resp: TriggerResponse = {};
         sendJson(res, 200, resp);
         return;

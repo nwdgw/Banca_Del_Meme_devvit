@@ -7,6 +7,8 @@
   },
   "triggers": {
     "onPostCreate": "/internal/triggers/on-post-create",
+    "onPostDelete": "/internal/triggers/on-post-delete",
+    "onModAction": "/internal/triggers/on-mod-action",
     "onCommentCreate": "/internal/triggers/on-comment-create"
   },
   "scheduler": {
