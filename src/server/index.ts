@@ -18,7 +18,10 @@ import type {
   UiResponse,
 } from '@devvit/web/shared';
 import { getBotConfig } from './config.js';
-import { handlePostCreate } from './submitter.js';
+import {
+  cleanupInvestmentCommentIfModPost,
+  handlePostCreate,
+} from './submitter.js';
 import { handleCommentCreate } from './comment_worker.js';
 import { processMatureInvestments } from './calculator.js';
 import { processMatureBuyables } from './buyabler.js';
@@ -96,6 +99,17 @@ const server = createServer(async (req, res) => {
         const event = await readJsonBody<OnModActionRequest>(req);
         const cfg = await getBotConfig();
         await handleModAction(event, cfg);
+        const action = (event.action ?? '').toLowerCase();
+        if (
+          event.targetPost?.id &&
+          !event.targetComment?.id &&
+          (action === 'sticky' ||
+            action === 'distinguish' ||
+            action.includes('highlight') ||
+            action.includes('pin'))
+        ) {
+          await cleanupInvestmentCommentIfModPost(event.targetPost.id);
+        }
         const resp: TriggerResponse = {};
         sendJson(res, 200, resp);
         return;

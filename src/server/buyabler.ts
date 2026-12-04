@@ -27,7 +27,19 @@ export async function processMatureBuyables(cfg: BotConfig): Promise<void> {
       continue;
     }
 
-    if (submission.isStickied() || submission.distinguishedBy) {
+    const isHighlighted = await submission.isHighlighted().catch(() => false);
+    if (submission.isStickied() || submission.distinguishedBy || isHighlighted) {
+      const postInvestments = await getPostInvestments(buyable.post);
+      if (
+        postInvestments.length === 0 &&
+        buyable.response &&
+        buyable.response !== '0'
+      ) {
+        await reddit
+          .getCommentById(toFullCommentId(buyable.response))
+          .then((c) => c.delete())
+          .catch(() => undefined);
+      }
       await deleteBuyable(buyable.post);
       continue;
     }

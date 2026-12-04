@@ -2,9 +2,51 @@ import { reddit } from '@devvit/web/server';
 import type { OnPostCreateRequest } from '@devvit/web/shared';
 import type { BotConfig } from './config.js';
 import * as message from './message.js';
-import { createBuyable, getBuyable, getTelegramPost } from './models.js';
+import {
+  createBuyable,
+  deleteBuyable,
+  getBuyable,
+  getPostInvestments,
+  getTelegramPost,
+} from './models.js';
 import { postTelegram } from './telegram.js';
-import { normalizeCommentId, normalizePostId, toFullPostId } from './utils.js';
+import {
+  normalizeCommentId,
+  normalizePostId,
+  toFullCommentId,
+  toFullPostId,
+} from './utils.js';
+
+export async function cleanupInvestmentCommentIfModPost(
+  rawPostId: string
+): Promise<void> {
+  const postId = normalizePostId(rawPostId);
+  const buyable = await getBuyable(postId);
+  if (!buyable) {
+    return;
+  }
+
+  const post = await reddit
+    .getPostById(toFullPostId(postId))
+    .catch(() => null);
+  if (!post) {
+    return;
+  }
+
+  const isHighlighted = await post.isHighlighted().catch(() => false);
+  if (!post.isStickied() && !post.distinguishedBy && !isHighlighted) {
+    return;
+  }
+
+  const investments = await getPostInvestments(postId);
+  if (investments.length === 0 && buyable.response && buyable.response !== '0') {
+    await reddit
+      .getCommentById(toFullCommentId(buyable.response))
+      .then((c) => c.delete())
+      .catch(() => undefined);
+  }
+  await deleteBuyable(postId);
+}
 
 export async function handlePostCreate(
   event: OnPostCreateRequest,
@@ -45,7 +87,8 @@ export async function handlePostCreate(
     return;
   }
 
-  if (post.isStickied() || post.distinguishedBy) {
+  const isHighlighted = await post.isHighlighted().catch(() => false);
+  if (post.isStickied() || post.distinguishedBy || isHighlighted) {
     return;
   }
 
