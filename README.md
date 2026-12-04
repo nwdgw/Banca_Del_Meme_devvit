@@ -18,6 +18,8 @@ Include:
 
 ## Deploy su Reddit Devvit
 ```bash
+git clone https://github.com/nwdgw/Banca_Del_Meme_devvit.git
+cd Banca_Del_Meme_devvit
 npm install
 devvit login
 npm run typecheck
@@ -26,13 +28,20 @@ devvit upload
 devvit install r/BancaDelMeme
 ```
 
-Dopo l'installazione apri su Reddit:
-**Mod Tools → Installed Apps → bancadelmeme → Configure** e imposta:
-- `tgToken` (token del bot Telegram, salvato come secret globale)
-- `tgChannel` (es. `@BancaDelMeme` oppure ID numerico del canale)
-- `investmentDuration` (`14400` = 4 ore, oppure `86400` = 24 ore)
-- `startingBalance` (`1000`)
-- `adminAccounts` (account autorizzati a usare `!rimuovi <n>`, separati da virgola)
+> Nota sullo slug dell'app: se `devvit upload` segnala che il nome `"bancadelmeme"` è già occupato da un altro sviluppatore, modifica `"name"` in `devvit.json` (es. `"bancadelmeme-bot"`) e riesegui `npm run build && devvit upload`.
+
+### Configurazione dopo l'installazione
+1. **Token Telegram (segreto globale dell'app)**:
+   ```bash
+   devvit settings set tgToken
+   ```
+   *(incolla il `TG_TOKEN` di `@BotFather` quando richiesto).*
+2. **Impostazioni del subreddit**: apri su Reddit **Mod Tools → Installed Apps → bancadelmeme → Configure** e imposta:
+   - `tgChannel` (es. `@BancaDelMeme` oppure ID numerico del canale)
+   - `investmentDuration` (`14400` = 4 ore, oppure `86400` = 24 ore)
+   - `startingBalance` (`1000`)
+   - `adminAccounts` (account autorizzati a usare `!rimuovi <n>`, separati da virgola)
+   - `subredditSlug` (`BancaDelMeme` o nome del subreddit di test)
 
 ---
 

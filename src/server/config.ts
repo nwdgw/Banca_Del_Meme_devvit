@@ -1,4 +1,4 @@
-import { settings } from '@devvit/web/server';
+import { context, settings } from '@devvit/web/server';
 
 export interface BotConfig {
   POST_TO_REDDIT: boolean;
@@ -43,6 +43,12 @@ export async function getBotConfig(): Promise<BotConfig> {
     .map((name) => name.trim())
     .filter(Boolean);
 
+  const configuredSlug = subredditSlug?.trim();
+  const activeSubreddit =
+    configuredSlug && configuredSlug !== 'BancaDelMeme'
+      ? configuredSlug
+      : context.subredditName || configuredSlug || 'BancaDelMeme';
+
   return {
     POST_TO_REDDIT: postToReddit ?? true,
     IS_MODERATOR: isModerator ?? true,
@@ -51,7 +57,7 @@ export async function getBotConfig(): Promise<BotConfig> {
     ADMIN_ACCOUNTS: adminAccounts,
     CLOSED: closed ?? false,
     MAINTENANCE: maintenance ?? false,
-    SUBREDDITS: [subredditSlug?.trim() || 'BancaDelMeme'],
+    SUBREDDITS: [activeSubreddit],
     TG_TOKEN: (tgToken ?? '').trim(),
     TG_CHANNEL: (tgChannel ?? '').trim(),
   };
