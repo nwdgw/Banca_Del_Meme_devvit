@@ -52,7 +52,7 @@ export async function getBotConfig(): Promise<BotConfig> {
   return {
     POST_TO_REDDIT: postToReddit ?? true,
     IS_MODERATOR: isModerator ?? true,
-    INVESTMENT_DURATION: investmentDuration ?? 14400,
+    INVESTMENT_DURATION: investmentDuration ?? 86400,
     STARTING_BALANCE: startingBalance ?? 1000,
     ADMIN_ACCOUNTS: adminAccounts,
     CLOSED: closed ?? false,

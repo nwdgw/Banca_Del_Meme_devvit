@@ -6,7 +6,7 @@ export const helpDict: Record<string, string> = {
   crea: 'Crea il tuo conto.',
   aiuto: 'Mostra un aiuto.',
   investi:
-    "Investi l'ammontare specificato di Mem€ in uno specifico post. A seconda dell'ammontare di upvotes del post, dopo 4 ore potrai ricevere o perdere il tuo investimento.",
+    "Investi l'ammontare specificato di Mem€ in uno specifico post. A seconda dell'ammontare di upvotes del post, dopo 24 ore potrai ricevere o perdere il tuo investimento.",
   mercato: 'Mostra delle statistiche sul mercato.',
   template:
     'Permette a OP di specificare il link del template che verrà inserito nel messaggio sticky del post.',

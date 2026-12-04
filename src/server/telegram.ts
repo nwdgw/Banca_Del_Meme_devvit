@@ -181,7 +181,13 @@ export async function handleModAction(
   event: OnModActionRequest,
   cfg: BotConfig
 ): Promise<void> {
-  if (event.action !== 'removelink' && event.action !== 'spamlink') {
+  const action = (event.action ?? '').toLowerCase();
+  if (
+    action !== 'removelink' &&
+    action !== 'spamlink' &&
+    action !== 'remove_post' &&
+    action !== 'spam_post'
+  ) {
     return;
   }
   const rawPostId = event.targetPost?.id;
@@ -189,7 +195,7 @@ export async function handleModAction(
   await deleteTelegramMessageForPost(
     rawPostId,
     cfg,
-    `onModAction:${event.action}`
+    `onModAction:${action}`
   );
 }
 

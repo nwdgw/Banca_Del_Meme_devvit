@@ -38,7 +38,7 @@ devvit install r/BancaDelMeme
    *(incolla il `TG_TOKEN` di `@BotFather` quando richiesto).*
 2. **Impostazioni del subreddit**: apri su Reddit **Mod Tools → Installed Apps → bancadelmeme → Configure** e imposta:
    - `tgChannel` (es. `@BancaDelMeme` oppure ID numerico del canale)
-   - `investmentDuration` (`14400` = 4 ore, oppure `86400` = 24 ore)
+   - `investmentDuration` (`86400` = 24 ore)
    - `startingBalance` (`1000`)
    - `adminAccounts` (account autorizzati a usare `!rimuovi <n>`, separati da virgola)
    - `subredditSlug` (`BancaDelMeme` o nome del subreddit di test)

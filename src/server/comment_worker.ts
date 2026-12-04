@@ -3,6 +3,7 @@ import type { OnCommentCreateRequest } from '@devvit/web/shared';
 import type { BotConfig } from './config.js';
 import { helpDict } from './help_info.js';
 import * as message from './message.js';
+import { deleteTelegramMessageForPost } from './telegram.js';
 import {
   KEYS,
   createInvestor,
@@ -362,6 +363,7 @@ export async function handleCommentCreate(
             text: message.rimozione(arg1, extra),
           });
           await post.remove();
+          await deleteTelegramMessageForPost(post.id, cfg, 'cmd-rimuovi');
           const cmdComment = await reddit.getCommentById(
             toFullCommentId(comment.id)
           );

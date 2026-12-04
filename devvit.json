@@ -79,8 +79,8 @@
       },
       "investmentDuration": {
         "type": "number",
-        "label": "Durata investimento in secondi (es. 14400 = 4 ore, 86400 = 24 ore)",
-        "defaultValue": 14400
+        "label": "Durata investimento in secondi (86400 = 24 ore)",
+        "defaultValue": 86400
       },
       "startingBalance": {
         "type": "number",
