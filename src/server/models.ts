@@ -58,6 +58,7 @@ export const KEYS = {
   commentLock: (commentId: string) => `bdb:comment:lock:${commentId}`,
   rootWarn: (postId: string, authorName: string) =>
     `bdb:rootwarn:${postId}:${authorName.toLowerCase()}`,
+  investPrompt: (botReplyId: string) => `bdb:invest:prompt:${botReplyId}`,
 };
 
 export async function getInvestor(name: string): Promise<InvestorRecord | null> {
@@ -520,4 +521,44 @@ export async function canSendRootWarning(
     expiration: new Date(Date.now() + 300_000),
   });
   return res === 'OK';
+}
+
+export interface InvestPromptRecord {
+  authorName: string;
+  postId: string;
+  userCommentId: string;
+}
+
+export async function saveInvestPrompt(
+  botReplyId: string,
+  record: InvestPromptRecord
+): Promise<void> {
+  if (!botReplyId || botReplyId === '0') return;
+  const key = KEYS.investPrompt(botReplyId);
+  await redis.hSet(key, {
+    authorName: record.authorName,
+    postId: record.postId,
+    userCommentId: record.userCommentId,
+  });
+  await redis.expire(key, 900);
+}
+
+export async function getInvestPrompt(
+  botReplyId: string
+): Promise<InvestPromptRecord | null> {
+  if (!botReplyId || botReplyId === '0') return null;
+  const raw = await redis.hGetAll(KEYS.investPrompt(botReplyId));
+  if (!raw || !raw.authorName || !raw.postId) {
+    return null;
+  }
+  return {
+    authorName: raw.authorName,
+    postId: raw.postId,
+    userCommentId: raw.userCommentId ?? '',
+  };
+}
+
+export async function deleteInvestPrompt(botReplyId: string): Promise<void> {
+  if (!botReplyId || botReplyId === '0') return;
+  await redis.del(KEYS.investPrompt(botReplyId));
 }

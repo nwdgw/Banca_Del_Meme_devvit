@@ -12,9 +12,11 @@ import {
   canSendRootWarning,
   createInvestment,
   createInvestor,
+  deleteInvestPrompt,
   getActiveInvestmentsForUser,
   getBuyable,
   getCommentState,
+  getInvestPrompt,
   getInvestor,
   getInvestorNetworth,
   getMarketStats,
@@ -23,6 +25,7 @@ import {
   refreshLeaderboardScore,
   releaseCommentLock,
   saveCommentState,
+  saveInvestPrompt,
   saveInvestment,
   saveInvestor,
   type CommentStateRecord,
@@ -99,6 +102,7 @@ type ParsedCommand =
   | { kind: 'versione' }
   | { kind: 'vendi' }
   | { kind: 'investitutto' }
+  | { kind: 'investi_prompt' }
   | { kind: 'investi'; rawAmount: string; rawSuffix?: string }
   | { kind: 'aiuto'; topic?: string }
   | { kind: 'template'; rawUrl: string }
@@ -121,7 +125,6 @@ function cleanLine(rawLine: string): string {
   if (!line || line.startsWith('>')) {
     return '';
   }
-  // Rimuove eventuali marcatori Markdown attorno al comando (es. **!saldo**, `!investi 100`)
   line = line.replace(/^[*_`~]+/, '').replace(/[*_`~]+$/, '').trim();
   return line.replace(/\s+/g, ' ');
 }
@@ -165,6 +168,9 @@ function parseCommand(body: string): ParsedCommand | null {
     if (/^!\s*(?:investi|invest)\s*(?:tutto|all|all[\s-]*in|max)$/i.test(line)) {
       return { kind: 'investitutto' };
     }
+    if (/^!\s*(?:investi|invest)$/i.test(line)) {
+      return { kind: 'investi_prompt' };
+    }
 
     const helpMatch = /^!\s*(?:aiuto|help)(?:\s+!?\s*([a-zA-Z]+))?$/i.exec(line);
     if (helpMatch) {
@@ -195,6 +201,28 @@ function parseCommand(body: string): ParsedCommand | null {
     if (rimuoviMatch) {
       return { kind: 'rimuovi', rule: rimuoviMatch[1] };
     }
+  }
+  return null;
+}
+
+function parsePromptReplyAmount(body: string): ParsedCommand | null {
+  const lines = body.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = cleanLine(rawLine);
+    if (!line) continue;
+    if (/^(?:tutto|all|all[\s-]*in|max)$/i.test(line)) {
+      return { kind: 'investitutto' };
+    }
+    const amtMatch =
+      /^([0-9][0-9.,]*)\s*(quin|quad|k|m|b|t|q|%)?(?:\s|$)/i.exec(line);
+    if (amtMatch) {
+      return {
+        kind: 'investi',
+        rawAmount: amtMatch[1],
+        rawSuffix: amtMatch[2],
+      };
+    }
+    break;
   }
   return null;
 }
@@ -237,7 +265,6 @@ export function parseLocalizedNumber(raw: string): number | null {
     const lastDot = s.lastIndexOf('.');
     const lastComma = s.lastIndexOf(',');
     if (lastComma > lastDot) {
-      // Stile italiano: 1.000,50 -> rimuovi '.', poi ',' -> '.'
       const intPart = s.slice(0, lastComma);
       const fracPart = s.slice(lastComma + 1);
       if (intPart.includes(',') || !/^\d+$/.test(fracPart)) return null;
@@ -246,7 +273,6 @@ export function parseLocalizedNumber(raw: string): number | null {
       }
       normalized = `${intPart.replace(/\./g, '')}.${fracPart}`;
     } else {
-      // Stile anglosassone: 1,000.50 -> rimuovi ','
       const intPart = s.slice(0, lastDot);
       const fracPart = s.slice(lastDot + 1);
       if (intPart.includes('.') || !/^\d+$/.test(fracPart)) return null;
@@ -333,18 +359,24 @@ async function replyOrEditBotComment(
 
 async function ensureInvestor(
   authorName: string,
-  commentId: string,
-  cfg: BotConfig
-): Promise<InvestorRecord> {
+  startingBalance: number
+): Promise<{ investor: InvestorRecord; justCreated: boolean }> {
   const existing = await getInvestor(authorName);
-  if (existing) return existing;
-  const created = await createInvestor(authorName, cfg.STARTING_BALANCE);
-  await replyOrEditBotComment(
-    commentId,
-    message.modifyCreate(authorName, cfg.STARTING_BALANCE),
-    cfg
-  );
-  return created;
+  if (existing) {
+    return { investor: existing, justCreated: false };
+  }
+  const created = await createInvestor(authorName, startingBalance);
+  return { investor: created, justCreated: true };
+}
+
+function withCreatedBanner(
+  justCreated: boolean,
+  authorName: string,
+  startingBalance: number,
+  body: string
+): string {
+  if (!justCreated) return body;
+  return `${message.modifyCreateBanner(authorName, startingBalance)}\n\n${body}`;
 }
 
 interface CommentEventInput {
@@ -364,8 +396,7 @@ async function processCommentEvent(
   input: CommentEventInput,
   cfg: BotConfig
 ): Promise<void> {
-  const rawCommentId = input.commentId;
-  const commentId = normalizeCommentId(rawCommentId);
+  const commentId = normalizeCommentId(input.commentId);
   const postId = normalizePostId(input.postId);
   const authorName = input.authorName;
 
@@ -442,8 +473,9 @@ async function processCommentEvent(
     }
 
     // 2. Risposta a un commento: verifica che il genitore appartenga al bot
+    const parentCommentId = normalizeCommentId(input.parentId);
     const parentComment = await reddit
-      .getCommentById(toFullCommentId(input.parentId))
+      .getCommentById(toFullCommentId(parentCommentId))
       .catch(() => null);
     if (
       !parentComment ||
@@ -501,7 +533,23 @@ async function processCommentEvent(
       return;
     }
 
-    const cmd = parseCommand(trimmedBody);
+    let cmd = parseCommand(trimmedBody);
+    let activePromptUserCommentId: string | undefined;
+
+    // Se sta rispondendo al prompt "Quanto vuoi investire?" dello stesso autore
+    const promptInfo = await getInvestPrompt(parentCommentId);
+    if (
+      !cmd &&
+      promptInfo &&
+      promptInfo.authorName.toLowerCase() === authorName.toLowerCase() &&
+      promptInfo.postId === postId
+    ) {
+      cmd = parsePromptReplyAmount(trimmedBody);
+      if (cmd) {
+        activePromptUserCommentId = promptInfo.userCommentId;
+      }
+    }
+
     if (!cmd) {
       await respond(message.cmdSconosciuto(), 'error', 'unknown');
       return;
@@ -568,41 +616,101 @@ async function processCommentEvent(
         return;
       }
 
+      case 'investi_prompt': {
+        if (cfg.CLOSED) {
+          await respond(message.CLOSED_ORG, 'ok', 'closed');
+          return;
+        }
+        const replyId = await respond(
+          message.investAskAmount(),
+          'error',
+          'investi_prompt'
+        );
+        await saveInvestPrompt(replyId, {
+          authorName,
+          postId,
+          userCommentId: commentId,
+        });
+        return;
+      }
+
       case 'investi': {
-        const investor = await ensureInvestor(authorName, commentId, cfg);
-        await executeInvest(
+        const { investor, justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
+        const ok = await executeInvest(
           investor,
+          justCreated,
           commentId,
           postId,
-          createdAtSec,
           cfg,
           cmd.rawAmount,
           cmd.rawSuffix,
           respond
         );
+        if (ok) {
+          if (prevState?.lastReplyKind === 'investi_prompt' && prevState.replyId) {
+            await deleteInvestPrompt(prevState.replyId);
+          }
+          if (promptInfo && activePromptUserCommentId) {
+            await deleteInvestPrompt(parentCommentId);
+            await saveCommentState(activePromptUserCommentId, {
+              status: 'ok',
+              replyId: parentCommentId,
+              attempts: 1,
+              lastReplyKind: 'invest_from_prompt',
+            });
+          }
+        }
         return;
       }
 
       case 'investitutto': {
-        const investor = await ensureInvestor(authorName, commentId, cfg);
-        await executeInvest(
+        const { investor, justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
+        const ok = await executeInvest(
           investor,
+          justCreated,
           commentId,
           postId,
-          createdAtSec,
           cfg,
           String(investor.balance),
           undefined,
           respond
         );
+        if (ok) {
+          if (prevState?.lastReplyKind === 'investi_prompt' && prevState.replyId) {
+            await deleteInvestPrompt(prevState.replyId);
+          }
+          if (promptInfo && activePromptUserCommentId) {
+            await deleteInvestPrompt(parentCommentId);
+            await saveCommentState(activePromptUserCommentId, {
+              status: 'ok',
+              replyId: parentCommentId,
+              attempts: 1,
+              lastReplyKind: 'invest_from_prompt',
+            });
+          }
+        }
         return;
       }
 
       case 'saldo': {
-        const investor = await ensureInvestor(authorName, commentId, cfg);
+        const { investor, justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
         const netWorth = await getInvestorNetworth(authorName);
         await respond(
-          message.modifyBalance(investor.balance, netWorth),
+          withCreatedBanner(
+            justCreated,
+            authorName,
+            cfg.STARTING_BALANCE,
+            message.modifyBalance(investor.balance, netWorth)
+          ),
           'ok',
           'saldo'
         );
@@ -610,10 +718,18 @@ async function processCommentEvent(
       }
 
       case 'bancarotta': {
-        const investor = await ensureInvestor(authorName, commentId, cfg);
+        const { investor, justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
         if (investor.balance >= cfg.STARTING_BALANCE * 0.5) {
           await respond(
-            message.modifyBrokeMoney(investor.balance),
+            withCreatedBanner(
+              justCreated,
+              authorName,
+              cfg.STARTING_BALANCE,
+              message.modifyBrokeMoney(investor.balance)
+            ),
             'ok',
             'bancarotta_rich'
           );
@@ -640,10 +756,18 @@ async function processCommentEvent(
       }
 
       case 'attivi': {
-        await ensureInvestor(authorName, commentId, cfg);
+        const { justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
         const active = await getActiveInvestmentsForUser(authorName);
         await respond(
-          message.modifyActive(active, cfg.INVESTMENT_DURATION),
+          withCreatedBanner(
+            justCreated,
+            authorName,
+            cfg.STARTING_BALANCE,
+            message.modifyActive(active, cfg.INVESTMENT_DURATION)
+          ),
           'ok',
           'attivi'
         );
@@ -704,7 +828,10 @@ async function processCommentEvent(
           await respond(message.CLOSED_ORG, 'ok', 'closed');
           return;
         }
-        await ensureInvestor(authorName, commentId, cfg);
+        const { justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
         const post = await reddit.getPostById(toFullPostId(postId));
         const allForPost = await getPostInvestments(postId);
         const activeUserPostInvs = allForPost
@@ -727,7 +854,12 @@ async function processCommentEvent(
         }
         await refreshLeaderboardScore(authorName);
         await respond(
-          message.modifySellInvestment(activeUserPostInvs.length, taxes),
+          withCreatedBanner(
+            justCreated,
+            authorName,
+            cfg.STARTING_BALANCE,
+            message.modifySellInvestment(activeUserPostInvs.length, taxes)
+          ),
           'ok',
           'vendi'
         );
@@ -827,9 +959,9 @@ export async function handleCommentUpdate(
 
 async function executeInvest(
   investor: InvestorRecord,
+  justCreated: boolean,
   commentId: string,
   postId: string,
-  commentCreatedAtSec: number,
   cfg: BotConfig,
   rawAmount: string,
   rawSuffix: string | undefined,
@@ -838,16 +970,34 @@ async function executeInvest(
     status: 'ok' | 'error',
     replyKind: string
   ) => Promise<string>
-): Promise<void> {
+): Promise<boolean> {
   if (cfg.CLOSED) {
-    await respond(message.CLOSED_ORG, 'ok', 'closed');
-    return;
+    await respond(
+      withCreatedBanner(
+        justCreated,
+        investor.name,
+        cfg.STARTING_BALANCE,
+        message.CLOSED_ORG
+      ),
+      'ok',
+      'closed'
+    );
+    return false;
   }
 
   const parsedValue = parseLocalizedNumber(rawAmount);
   if (parsedValue === null) {
-    await respond(message.cmdSconosciuto(), 'error', 'invest_syntax');
-    return;
+    await respond(
+      withCreatedBanner(
+        justCreated,
+        investor.name,
+        cfg.STARTING_BALANCE,
+        message.cmdSconosciuto()
+      ),
+      'error',
+      'invest_syntax'
+    );
+    return false;
   }
 
   const suffix = rawSuffix?.toLowerCase();
@@ -857,60 +1007,90 @@ async function executeInvest(
   if (mult === '%') {
     if (parsedValue > 100) {
       await respond(
-        message.modifyInsuff(investor.balance),
+        withCreatedBanner(
+          justCreated,
+          investor.name,
+          cfg.STARTING_BALANCE,
+          message.modifyInsuff(investor.balance)
+        ),
         'error',
         'invest_insuff'
       );
-      return;
+      return false;
     }
     amount = Math.floor(investor.balance * (parsedValue / 100));
   } else {
     const rawProduct = parsedValue * mult;
     if (!Number.isFinite(rawProduct)) {
       await respond(
-        message.modifyInsuff(investor.balance),
+        withCreatedBanner(
+          justCreated,
+          investor.name,
+          cfg.STARTING_BALANCE,
+          message.modifyInsuff(investor.balance)
+        ),
         'error',
         'invest_insuff'
       );
-      return;
+      return false;
     }
     amount = Math.floor(rawProduct);
   }
 
   const minim = Math.floor(investor.balance / 100);
   if (amount < minim || amount < 100) {
-    await respond(message.modifyMinInvest(minim), 'error', 'invest_min');
-    return;
+    await respond(
+      withCreatedBanner(
+        justCreated,
+        investor.name,
+        cfg.STARTING_BALANCE,
+        message.modifyMinInvest(minim)
+      ),
+      'error',
+      'invest_min'
+    );
+    return false;
   }
 
   const newBalance = investor.balance - amount;
   if (newBalance < 0) {
     await respond(
-      message.modifyInsuff(investor.balance),
+      withCreatedBanner(
+        justCreated,
+        investor.name,
+        cfg.STARTING_BALANCE,
+        message.modifyInsuff(investor.balance)
+      ),
       'error',
       'invest_insuff'
     );
-    return;
+    return false;
   }
 
+  // Per i furbetti: legge gli upvote e il timestamp esatti nel momento in cui viene indicato l'importo
+  const nowSec = Math.floor(Date.now() / 1000);
   const post = await reddit.getPostById(toFullPostId(postId));
   const upvotesNow = Math.max(1, Math.trunc(post.score));
   const postSec = Math.floor(post.createdAt.getTime() / 1000);
-  const deltatime = Math.min(
-    Math.floor((commentCreatedAtSec - postSec) / 60),
-    60
-  );
+  const deltatime = Math.min(Math.floor((nowSec - postSec) / 60), 60);
 
-  const responseId = await respond(
-    message.modifyInvest(
-      amount,
-      upvotesNow,
-      newBalance,
-      cfg.INVESTMENT_DURATION
-    ),
-    'ok',
-    'invest_ok'
-  );
+  const replyText = justCreated
+    ? message.modifyCreateAndInvest(
+        investor.name,
+        cfg.STARTING_BALANCE,
+        amount,
+        upvotesNow,
+        newBalance,
+        cfg.INVESTMENT_DURATION
+      )
+    : message.modifyInvest(
+        amount,
+        upvotesNow,
+        newBalance,
+        cfg.INVESTMENT_DURATION
+      );
+
+  const responseId = await respond(replyText, 'ok', 'invest_ok');
 
   investor.balance = newBalance;
   await createInvestment({
@@ -920,9 +1100,10 @@ async function executeInvest(
     comment: commentId,
     name: investor.name,
     amount,
-    time: Math.floor(Date.now() / 1000),
+    time: nowSec,
     done: false,
     response: responseId,
   });
   await saveInvestor(investor);
+  return true;
 }

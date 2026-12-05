@@ -289,3 +289,29 @@ export function rootCommandWarning(pinnedCommentUrl?: string): string {
 
 *(Modificare questo commento non lo sposterà sotto al commento fissato: scrivi una nuova risposta lì).*`;
 }
+
+export function investAskAmount(): string {
+  return `Quanto vuoi investire? Rispondi a questo commento indicando l'importo (es. \`100\`, \`1.000,50\`, \`50%\`, \`tutto\`) oppure modifica il tuo commento precedente (es. \`!investi 100\`).
+
+*(L'investimento verrà aperto solo dal momento in cui specifichi l'importo).*`;
+}
+
+export function modifyCreateBanner(username: string, startingBalance: number): string {
+  return `*Conto creato!*
+Grazie ${username} per aver creato un conto /r/BancaDelMeme con saldo iniziale di **${formatInt(startingBalance)} Mem€**.`;
+}
+
+export function modifyCreateAndInvest(
+  username: string,
+  startingBalance: number,
+  amount: number,
+  initialUpvotes: number,
+  newBalance: number,
+  investmentDurationSeconds: number
+): string {
+  return (
+    `*Conto creato e investimento attivo!*\n` +
+    `Grazie ${username} per aver creato un conto /r/BancaDelMeme con saldo iniziale di **${formatInt(startingBalance)} Mem€**.\n\n` +
+    modifyInvest(amount, initialUpvotes, newBalance, investmentDurationSeconds)
+  );
+}
