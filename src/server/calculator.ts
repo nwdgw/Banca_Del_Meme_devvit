@@ -110,6 +110,40 @@ export async function processMatureInvestments(cfg: BotConfig): Promise<void> {
     await saveInvestment(investment);
     await saveInvestor(investor);
 
+    // Notifica opzionale attivata con !aggiornami
+    if (investor.notify && cfg.POST_TO_REDDIT) {
+      const subName = cfg.SUBREDDITS[0] || 'BancaDelMeme';
+      const replyRef =
+        investment.response && investment.response !== '0'
+          ? investment.response
+          : investment.comment;
+      const permalink = `https://www.reddit.com/r/${subName}/comments/${investment.post}/_/${replyRef}`;
+      const notif = message.notifyInvestmentMatured(
+        investment.amount,
+        investment.upvotes,
+        upvotesNow,
+        profit,
+        investor.balance,
+        permalink
+      );
+      const sentDm = await reddit
+        .sendPrivateMessage({
+          to: investor.name,
+          subject: notif.subject,
+          text: notif.text,
+        })
+        .then(() => true)
+        .catch(() => false);
+      if (!sentDm && investment.comment) {
+        await reddit
+          .submitComment({
+            id: toFullCommentId(investment.comment),
+            text: notif.text,
+          })
+          .catch(() => undefined);
+      }
+    }
+
     // Controllo automatico bancarotta dopo la chiusura investimento
     if (investor.balance < cfg.STARTING_BALANCE * 0.5) {
       const activeRemaining = await getActiveInvestmentsForUser(investor.name);

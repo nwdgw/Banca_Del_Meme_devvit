@@ -63,6 +63,8 @@ const HELP_ALIASES: Record<string, string> = {
   market: 'mercato',
   sell: 'vendi',
   version: 'versione',
+  notifiche: 'aggiornami',
+  notify: 'aggiornami',
 };
 
 const ROOT_COMMAND_WORDS = new Set([
@@ -89,6 +91,9 @@ const ROOT_COMMAND_WORDS = new Set([
   'template',
   'vendi',
   'sell',
+  'aggiornami',
+  'notifiche',
+  'notify',
 ]);
 
 type ParsedCommand =
@@ -101,6 +106,7 @@ type ParsedCommand =
   | { kind: 'top' }
   | { kind: 'versione' }
   | { kind: 'vendi' }
+  | { kind: 'aggiornami'; mode?: 'on' | 'off' }
   | { kind: 'investitutto' }
   | { kind: 'investi_prompt' }
   | { kind: 'investi'; rawAmount: string; rawSuffix?: string }
@@ -170,6 +176,21 @@ function parseCommand(body: string): ParsedCommand | null {
     }
     if (/^!\s*(?:investi|invest)$/i.test(line)) {
       return { kind: 'investi_prompt' };
+    }
+
+    const notifyMatch =
+      /^!\s*(?:aggiornami|notifiche|notify)(?:\s+(on|off|attiva|disattiva|si|sì|no))?$/i.exec(
+        line
+      );
+    if (notifyMatch) {
+      const arg = notifyMatch[1]?.toLowerCase();
+      const mode: 'on' | 'off' | undefined =
+        arg === 'on' || arg === 'attiva' || arg === 'si' || arg === 'sì'
+          ? 'on'
+          : arg === 'off' || arg === 'disattiva' || arg === 'no'
+            ? 'off'
+            : undefined;
+      return { kind: 'aggiornami', mode };
     }
 
     const helpMatch = /^!\s*(?:aiuto|help)(?:\s+!?\s*([a-zA-Z]+))?$/i.exec(line);
@@ -448,8 +469,21 @@ async function processCommentEvent(
         return;
       }
       const buyable = await getBuyable(postId);
-      if (!buyable || !buyable.response || buyable.response === '0') {
-        return;
+      const hasPinnedReply = Boolean(buyable?.response && buyable.response !== '0');
+      if (!hasPinnedReply) {
+        const post = await reddit.getPostById(toFullPostId(postId)).catch(() => null);
+        const isHighlighted = post
+          ? await post.isHighlighted().catch(() => false)
+          : false;
+        if (
+          !post ||
+          post.removed ||
+          post.isStickied() ||
+          Boolean(post.distinguishedBy) ||
+          isHighlighted
+        ) {
+          return;
+        }
       }
       const allowed = await canSendRootWarning(postId, authorName);
       if (!allowed) {
@@ -457,7 +491,9 @@ async function processCommentEvent(
       }
 
       const subredditName = cfg.SUBREDDITS[0] || 'BancaDelMeme';
-      const pinnedUrl = `/r/${subredditName}/comments/${postId}/_/${buyable.response}`;
+      const pinnedUrl = hasPinnedReply
+        ? `/r/${subredditName}/comments/${postId}/_/${buyable!.response}`
+        : undefined;
       const replyId = await replyOrEditBotComment(
         commentId,
         message.rootCommandWarning(pinnedUrl),
@@ -819,6 +855,32 @@ async function processCommentEvent(
           message.modifyDeployVersion(deployDate),
           'ok',
           'versione'
+        );
+        return;
+      }
+
+      case 'aggiornami': {
+        const { investor, justCreated } = await ensureInvestor(
+          authorName,
+          cfg.STARTING_BALANCE
+        );
+        const nextNotify =
+          cmd.mode === 'on'
+            ? true
+            : cmd.mode === 'off'
+              ? false
+              : !Boolean(investor.notify);
+        investor.notify = nextNotify;
+        await saveInvestor(investor);
+        await respond(
+          withCreatedBanner(
+            justCreated,
+            authorName,
+            cfg.STARTING_BALANCE,
+            message.notifyToggled(nextNotify)
+          ),
+          'ok',
+          'aggiornami'
         );
         return;
       }

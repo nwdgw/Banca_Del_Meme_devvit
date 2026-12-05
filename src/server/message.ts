@@ -125,6 +125,7 @@ Ecco una lista di tutti i comandi che funzionano con me:
 - \`!mercato\` - Mostra il MeMercato Azionario attuale
 - \`!top\` - Mostra i migliori investitori
 - \`!vendi\` - Chiude in anticipo gli investimenti in quel topic (con penalità)
+- \`!aggiornami\` - Attiva/disattiva la notifica quando matura un investimento
 - \`!versione\` - Mostra la versione attuale del bot
 - \`!template https://imgur.com/...\` **(solo per OP, utile per linkare i template)**
 Per avere aiuto su un singolo comando, semplicemente scrivi \`!aiuto\`
@@ -314,4 +315,43 @@ export function modifyCreateAndInvest(
     `Grazie ${username} per aver creato un conto /r/BancaDelMeme con saldo iniziale di **${formatInt(startingBalance)} Mem€**.\n\n` +
     modifyInvest(amount, initialUpvotes, newBalance, investmentDurationSeconds)
   );
+}
+
+export function notifyToggled(enabled: boolean): string {
+  if (enabled) {
+    return `Notifiche **attivate**! Ti invierò un messaggio (o una risposta al tuo commento) ogni volta che maturerà un tuo investimento.
+
+*(Scrivi di nuovo \`!aggiornami\` o \`!aggiornami off\` quando vuoi disattivarle).*`;
+  }
+  return `Notifiche **disattivate**. Non riceverai più messaggi automatici alla chiusura degli investimenti.
+
+*(Scrivi \`!aggiornami\` quando vuoi riattivarle).*`;
+}
+
+export function notifyInvestmentMatured(
+  amount: number,
+  initialUpvotes: number,
+  finalUpvotes: number,
+  profit: number,
+  newBalance: number,
+  permalink: string
+): { subject: string; text: string } {
+  const sign = profit > 0 ? '+' : '';
+  const pct = Math.round((profit / amount) * 100);
+  const outcome =
+    profit > 0
+      ? `Hai guadagnato **${formatInt(profit)} Mem€** (+${pct}%)`
+      : profit < 0
+        ? `Hai perso **${formatInt(-profit)} Mem€** (${pct}%)`
+        : `Sei andato in pari (**0 Mem€**)`;
+
+  const subject = `BancaDelMeme: investimento chiuso (${sign}${formatInt(profit)} Mem€)`;
+  const text = `Il tuo investimento su [questo post](${permalink}) è maturato!
+
+- **Investito:** ${formatInt(amount)} Mem€ (@ ${formatInt(initialUpvotes)} → ${formatInt(finalUpvotes)} upvote)
+- **Risultato:** ${outcome}
+- **Nuovo saldo:** **${formatNumber(newBalance)} Mem€**
+
+*(Scrivi \`!aggiornami off\` sotto un commento del bot per disattivare queste notifiche).*`;
+  return { subject, text };
 }

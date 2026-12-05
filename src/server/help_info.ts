@@ -16,4 +16,6 @@ export const helpDict: Record<string, string> = {
   vendi:
     "Concludi in anticipo il tuo investimento attivo nel post in questione (1% di commissione sull'investimento per ora di anticipo).",
   investitutto: "Come investi, ma l'ammontare è uguale al tuo saldo.",
+  aggiornami:
+    'Attiva o disattiva la notifica automatica quando matura un tuo investimento.',
 };

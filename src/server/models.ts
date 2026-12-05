@@ -5,6 +5,7 @@ export interface InvestorRecord {
   balance: number;
   completed: number;
   broke: number;
+  notify?: boolean;
 }
 
 export interface InvestmentRecord {
@@ -71,6 +72,7 @@ export async function getInvestor(name: string): Promise<InvestorRecord | null> 
     balance: Number(raw.balance ?? 0),
     completed: Number(raw.completed ?? 0),
     broke: Number(raw.broke ?? 0),
+    notify: raw.notify === '1',
   };
 }
 
@@ -83,6 +85,7 @@ export async function createInvestor(
     balance: startingBalance,
     completed: 0,
     broke: 0,
+    notify: false,
   };
   await saveInvestor(inv);
   await redis.hSet(KEYS.investorsAll, { [name]: '1' });
@@ -96,6 +99,7 @@ export async function saveInvestor(investor: InvestorRecord): Promise<void> {
     balance: String(Math.trunc(investor.balance)),
     completed: String(Math.trunc(investor.completed)),
     broke: String(Math.trunc(investor.broke)),
+    notify: investor.notify ? '1' : '0',
   });
   await redis.hSet(KEYS.investorsAll, { [investor.name]: '1' });
   await refreshLeaderboardScore(investor.name, investor.balance);
@@ -504,7 +508,7 @@ export async function acquireCommentLock(commentId: string): Promise<boolean> {
     nx: true,
     expiration: new Date(Date.now() + 30_000),
   });
-  return res === 'OK';
+  return Boolean(res) && res !== 'false' && res !== '0' && res !== 'nil';
 }
 
 export async function releaseCommentLock(commentId: string): Promise<void> {
@@ -520,7 +524,7 @@ export async function canSendRootWarning(
     nx: true,
     expiration: new Date(Date.now() + 300_000),
   });
-  return res === 'OK';
+  return Boolean(res) && res !== 'false' && res !== '0' && res !== 'nil';
 }
 
 export interface InvestPromptRecord {
