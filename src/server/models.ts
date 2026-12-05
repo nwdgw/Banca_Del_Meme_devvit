@@ -54,6 +54,10 @@ export const KEYS = {
   templateDone: (postId: string) => `bdb:template:${postId}`,
   tgPosts: 'bdb:tg:posts',
   tgPostsOrder: 'bdb:tg:order',
+  commentState: (commentId: string) => `bdb:comment:state:${commentId}`,
+  commentLock: (commentId: string) => `bdb:comment:lock:${commentId}`,
+  rootWarn: (postId: string, authorName: string) =>
+    `bdb:rootwarn:${postId}:${authorName.toLowerCase()}`,
 };
 
 export async function getInvestor(name: string): Promise<InvestorRecord | null> {
@@ -456,4 +460,64 @@ export async function clearSeasonData(): Promise<{
     investments: seq,
     buyables: buyables.length,
   };
+}
+
+export interface CommentStateRecord {
+  status: 'ok' | 'error';
+  replyId: string;
+  attempts: number;
+  lastReplyKind: string;
+}
+
+export async function getCommentState(
+  commentId: string
+): Promise<CommentStateRecord | null> {
+  const raw = await redis.hGetAll(KEYS.commentState(commentId));
+  if (!raw || !raw.status) {
+    return null;
+  }
+  return {
+    status: raw.status === 'ok' ? 'ok' : 'error',
+    replyId: raw.replyId ?? '0',
+    attempts: Number(raw.attempts ?? 1),
+    lastReplyKind: raw.lastReplyKind ?? '',
+  };
+}
+
+export async function saveCommentState(
+  commentId: string,
+  state: CommentStateRecord
+): Promise<void> {
+  const key = KEYS.commentState(commentId);
+  await redis.hSet(key, {
+    status: state.status,
+    replyId: state.replyId,
+    attempts: String(state.attempts),
+    lastReplyKind: state.lastReplyKind,
+  });
+  await redis.expire(key, 86400);
+}
+
+export async function acquireCommentLock(commentId: string): Promise<boolean> {
+  const res = await redis.set(KEYS.commentLock(commentId), '1', {
+    nx: true,
+    expiration: new Date(Date.now() + 30_000),
+  });
+  return res === 'OK';
+}
+
+export async function releaseCommentLock(commentId: string): Promise<void> {
+  await redis.del(KEYS.commentLock(commentId));
+}
+
+export async function canSendRootWarning(
+  postId: string,
+  authorName: string
+): Promise<boolean> {
+  const key = KEYS.rootWarn(postId, authorName);
+  const res = await redis.set(key, '1', {
+    nx: true,
+    expiration: new Date(Date.now() + 300_000),
+  });
+  return res === 'OK';
 }

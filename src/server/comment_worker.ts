@@ -1,24 +1,34 @@
 import { reddit, redis } from '@devvit/web/server';
-import type { OnCommentCreateRequest } from '@devvit/web/shared';
+import type {
+  OnCommentCreateRequest,
+  OnCommentUpdateRequest,
+} from '@devvit/web/shared';
 import type { BotConfig } from './config.js';
 import { helpDict } from './help_info.js';
 import * as message from './message.js';
-import { deleteTelegramMessageForPost } from './telegram.js';
 import {
   KEYS,
-  createInvestor,
+  acquireCommentLock,
+  canSendRootWarning,
   createInvestment,
+  createInvestor,
   getActiveInvestmentsForUser,
+  getBuyable,
+  getCommentState,
   getInvestor,
   getInvestorNetworth,
   getMarketStats,
   getPostInvestments,
   getTopInvestors,
   refreshLeaderboardScore,
+  releaseCommentLock,
+  saveCommentState,
   saveInvestment,
   saveInvestor,
+  type CommentStateRecord,
   type InvestorRecord,
 } from './models.js';
+import { deleteTelegramMessageForPost } from './telegram.js';
 import {
   getDeployDate,
   normalizeCommentId,
@@ -38,35 +48,281 @@ const MULTIPLIERS: Record<string, number | '%'> = {
   '%': '%',
 };
 
-const MULT_PATTERN = Object.keys(MULTIPLIERS).join('|');
+const HELP_ALIASES: Record<string, string> = {
+  active: 'attivi',
+  bilancio: 'saldo',
+  balance: 'saldo',
+  broke: 'bancarotta',
+  create: 'crea',
+  help: 'aiuto',
+  invest: 'investi',
+  allin: 'investitutto',
+  market: 'mercato',
+  sell: 'vendi',
+  version: 'versione',
+};
 
-const COMMAND_REGEXES: RegExp[] = [
-  /^!attivi$/im,
-  /^!saldo$/im,
-  /^!bancarotta$/im,
-  /^!create$/im,
-  /^!crea$/im,
-  /^!aiuto\s*!?(.+)?$/im,
-  /^!ignora$/im,
-  new RegExp(`^!investi\\s+([\\d,.]+)\\s*(${MULT_PATTERN})?(?:\\s|$)`, 'im'),
-  new RegExp(`^!invest\\s+([\\d,.]+)\\s*(${MULT_PATTERN})?(?:\\s|$)`, 'im'),
-  /^!mercato$/im,
-  /^!top$/im,
-  /^!versione$/im,
-  /^!template\s+(https:\/\/\S+)$/im,
-  /^!template\s+\[(https:\/\/\S+)\]\(\1\)$/im,
-  /^!vendi$/im,
-  /^!investitutto$/im,
-  /^!rimuovi\s+(\d)$/im,
-];
+const ROOT_COMMAND_WORDS = new Set([
+  'attivi',
+  'active',
+  'saldo',
+  'bilancio',
+  'balance',
+  'bancarotta',
+  'broke',
+  'crea',
+  'create',
+  'aiuto',
+  'help',
+  'investi',
+  'invest',
+  'investitutto',
+  'allin',
+  'mercato',
+  'market',
+  'top',
+  'versione',
+  'version',
+  'template',
+  'vendi',
+  'sell',
+]);
 
-async function replyToComment(
+type ParsedCommand =
+  | { kind: 'ignora' }
+  | { kind: 'attivi' }
+  | { kind: 'saldo' }
+  | { kind: 'bancarotta' }
+  | { kind: 'crea' }
+  | { kind: 'mercato' }
+  | { kind: 'top' }
+  | { kind: 'versione' }
+  | { kind: 'vendi' }
+  | { kind: 'investitutto' }
+  | { kind: 'investi'; rawAmount: string; rawSuffix?: string }
+  | { kind: 'aiuto'; topic?: string }
+  | { kind: 'template'; rawUrl: string }
+  | { kind: 'rimuovi'; rule: string };
+
+function toEpochSeconds(raw: string | number | Date | undefined): number {
+  if (raw === undefined || raw === null) {
+    return Math.floor(Date.now() / 1000);
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw <= 0) return Math.floor(Date.now() / 1000);
+    return raw < 1e12 ? Math.floor(raw) : Math.floor(raw / 1000);
+  }
+  const ms = new Date(raw).getTime();
+  return Number.isFinite(ms) ? Math.floor(ms / 1000) : Math.floor(Date.now() / 1000);
+}
+
+function cleanLine(rawLine: string): string {
+  let line = rawLine.replace(/[\u200B-\u200D\uFEFF]/g, '').trim();
+  if (!line || line.startsWith('>')) {
+    return '';
+  }
+  // Rimuove eventuali marcatori Markdown attorno al comando (es. **!saldo**, `!investi 100`)
+  line = line.replace(/^[*_`~]+/, '').replace(/[*_`~]+$/, '').trim();
+  return line.replace(/\s+/g, ' ');
+}
+
+function parseCommand(body: string): ParsedCommand | null {
+  const lines = body.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = cleanLine(rawLine);
+    if (!line || !line.startsWith('!')) continue;
+
+    if (/^!\s*(?:ignora|ignore)$/i.test(line)) {
+      return { kind: 'ignora' };
+    }
+    if (/^!\s*(?:attivi|active)$/i.test(line)) {
+      return { kind: 'attivi' };
+    }
+    if (/^!\s*(?:saldo|bilancio|balance)$/i.test(line)) {
+      return { kind: 'saldo' };
+    }
+    if (/^!\s*(?:bancarotta|broke)$/i.test(line)) {
+      return { kind: 'bancarotta' };
+    }
+    if (/^!\s*(?:crea|create)$/i.test(line)) {
+      return { kind: 'crea' };
+    }
+    if (/^!\s*(?:mercato|market)$/i.test(line)) {
+      return { kind: 'mercato' };
+    }
+    if (/^!\s*top$/i.test(line)) {
+      return { kind: 'top' };
+    }
+    if (/^!\s*(?:versione|version)$/i.test(line)) {
+      return { kind: 'versione' };
+    }
+    if (/^!\s*(?:vendi|sell)$/i.test(line)) {
+      return { kind: 'vendi' };
+    }
+    if (/^!\s*(?:investitutto|all[\s-]*in)$/i.test(line)) {
+      return { kind: 'investitutto' };
+    }
+    if (/^!\s*(?:investi|invest)\s*(?:tutto|all|all[\s-]*in|max)$/i.test(line)) {
+      return { kind: 'investitutto' };
+    }
+
+    const helpMatch = /^!\s*(?:aiuto|help)(?:\s+!?\s*([a-zA-Z]+))?$/i.exec(line);
+    if (helpMatch) {
+      return { kind: 'aiuto', topic: helpMatch[1] };
+    }
+
+    const investMatch =
+      /^!\s*(?:investi|invest)\s*([0-9][0-9.,]*)\s*(quin|quad|k|m|b|t|q|%)?(?:\s|$)/i.exec(
+        line
+      );
+    if (investMatch) {
+      return {
+        kind: 'investi',
+        rawAmount: investMatch[1],
+        rawSuffix: investMatch[2],
+      };
+    }
+
+    const templateMatch =
+      /^!\s*template\s+(?:\[[^\]]*\]\()?(https?:\/\/[^\s)>\]]+)\)?$/i.exec(
+        line
+      );
+    if (templateMatch) {
+      return { kind: 'template', rawUrl: templateMatch[1] };
+    }
+
+    const rimuoviMatch = /^!\s*rimuovi\s+(\d+)$/i.exec(line);
+    if (rimuoviMatch) {
+      return { kind: 'rimuovi', rule: rimuoviMatch[1] };
+    }
+  }
+  return null;
+}
+
+function isLikelyRootBotCommand(body: string): boolean {
+  const lines = body.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = cleanLine(rawLine);
+    if (!line || !line.startsWith('!')) continue;
+    const match = /^!\s*([a-zA-Z]+)/.exec(line);
+    if (match && ROOT_COMMAND_WORDS.has(match[1].toLowerCase())) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Supporta formati italiani ed internazionali:
+ * - "1.000,50" -> 1000.50
+ * - "1,000.50" -> 1000.50
+ * - "1.000" / "1.000.000" -> 1000 / 1000000
+ * - "1,000" / "1,000,000" -> 1000 / 1000000
+ * - "1000,50" / "1,5" / "1.5" -> 1000.5 / 1.5 / 1.5
+ */
+export function parseLocalizedNumber(raw: string): number | null {
+  const s = raw.trim();
+  if (!/^[0-9][0-9.,]*$/.test(s)) {
+    return null;
+  }
+  if (s.endsWith('.') || s.endsWith(',')) {
+    return null;
+  }
+
+  const hasDot = s.includes('.');
+  const hasComma = s.includes(',');
+
+  let normalized: string;
+  if (hasDot && hasComma) {
+    const lastDot = s.lastIndexOf('.');
+    const lastComma = s.lastIndexOf(',');
+    if (lastComma > lastDot) {
+      // Stile italiano: 1.000,50 -> rimuovi '.', poi ',' -> '.'
+      const intPart = s.slice(0, lastComma);
+      const fracPart = s.slice(lastComma + 1);
+      if (intPart.includes(',') || !/^\d+$/.test(fracPart)) return null;
+      if (!/^\d{1,3}(\.\d{3})+$/.test(intPart) && intPart.includes('.')) {
+        return null;
+      }
+      normalized = `${intPart.replace(/\./g, '')}.${fracPart}`;
+    } else {
+      // Stile anglosassone: 1,000.50 -> rimuovi ','
+      const intPart = s.slice(0, lastDot);
+      const fracPart = s.slice(lastDot + 1);
+      if (intPart.includes('.') || !/^\d+$/.test(fracPart)) return null;
+      if (!/^\d{1,3}(,\d{3})+$/.test(intPart) && intPart.includes(',')) {
+        return null;
+      }
+      normalized = `${intPart.replace(/,/g, '')}.${fracPart}`;
+    }
+  } else if (hasDot) {
+    const dotCount = (s.match(/\./g) ?? []).length;
+    if (dotCount > 1) {
+      if (!/^\d{1,3}(\.\d{3})+$/.test(s)) return null;
+      normalized = s.replace(/\./g, '');
+    } else if (/^[1-9]\d{0,2}\.\d{3}$/.test(s)) {
+      normalized = s.replace(/\./g, '');
+    } else {
+      normalized = s;
+    }
+  } else if (hasComma) {
+    const commaCount = (s.match(/,/g) ?? []).length;
+    if (commaCount > 1) {
+      if (!/^\d{1,3}(,\d{3})+$/.test(s)) return null;
+      normalized = s.replace(/,/g, '');
+    } else if (/^[1-9]\d{0,2},\d{3}$/.test(s)) {
+      normalized = s.replace(/,/g, '');
+    } else {
+      normalized = s.replace(',', '.');
+    }
+  } else {
+    normalized = s;
+  }
+
+  const value = Number(normalized);
+  if (!Number.isFinite(value) || value <= 0) {
+    return null;
+  }
+  return value;
+}
+
+function normalizeTemplateUrl(raw: string): string | null {
+  const candidate = raw.trim();
+  if (/[\s()<>[\]]/.test(candidate)) {
+    return null;
+  }
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function replyOrEditBotComment(
   commentId: string,
   text: string,
-  cfg: BotConfig
+  cfg: BotConfig,
+  prevReplyId?: string
 ): Promise<string> {
   if (!cfg.POST_TO_REDDIT) {
     return '0';
+  }
+  if (prevReplyId && prevReplyId !== '0') {
+    try {
+      const existingReply = await reddit.getCommentById(
+        toFullCommentId(prevReplyId)
+      );
+      if (existingReply && !existingReply.removed) {
+        await existingReply.edit({ text });
+        return normalizeCommentId(existingReply.id);
+      }
+    } catch {
+      // Fallback: pubblica nuova risposta se la precedente non è più modificabile
+    }
   }
   const reply = await reddit.submitComment({
     id: toFullCommentId(commentId),
@@ -83,7 +339,7 @@ async function ensureInvestor(
   const existing = await getInvestor(authorName);
   if (existing) return existing;
   const created = await createInvestor(authorName, cfg.STARTING_BALANCE);
-  await replyToComment(
+  await replyOrEditBotComment(
     commentId,
     message.modifyCreate(authorName, cfg.STARTING_BALANCE),
     cfg
@@ -91,16 +347,38 @@ async function ensureInvestor(
   return created;
 }
 
-export async function handleCommentCreate(
-  event: OnCommentCreateRequest,
+interface CommentEventInput {
+  commentId: string;
+  parentId: string;
+  postId: string;
+  authorName: string;
+  body: string;
+  createdAt: string | number | Date | undefined;
+  deleted?: boolean;
+  spam?: boolean;
+  isUpdate: boolean;
+  previousBody?: string;
+}
+
+async function processCommentEvent(
+  input: CommentEventInput,
   cfg: BotConfig
 ): Promise<void> {
-  const comment = event.comment;
-  const authorName = event.author?.name;
-  if (!comment || !authorName) return;
+  const rawCommentId = input.commentId;
+  const commentId = normalizeCommentId(rawCommentId);
+  const postId = normalizePostId(input.postId);
+  const authorName = input.authorName;
 
-  // Ignora commenti root (solo risposte a commenti)
-  if (!comment.parentId || !comment.parentId.startsWith('t1_')) {
+  if (!commentId || !postId || !authorName) return;
+  if (input.deleted || input.spam) return;
+
+  const trimmedBody = input.body.trim();
+  if (!trimmedBody) return;
+  if (
+    input.isUpdate &&
+    input.previousBody !== undefined &&
+    trimmedBody === input.previousBody.trim()
+  ) {
     return;
   }
 
@@ -113,207 +391,321 @@ export async function handleCommentCreate(
     return;
   }
 
-  // Verifica che il commento genitore appartenga al bot (equivalente della inbox comment_replies)
-  const parentComment = await reddit.getCommentById(
-    toFullCommentId(comment.parentId)
-  );
-  if (
-    appUsername &&
-    parentComment.authorName.toLowerCase() !== appUsername.toLowerCase()
-  ) {
-    return;
-  }
-
-  // Ignora commenti più vecchi di 15 minuti
-  const createdAtSec = Math.floor(new Date(comment.createdAt).getTime() / 1000);
+  // Ignora commenti più vecchi di 15 minuti (impedisce abusi modificando vecchi commenti)
+  const createdAtSec = toEpochSeconds(input.createdAt);
   if (Math.floor(Date.now() / 1000) - createdAtSec > 900) {
     return;
   }
 
-  if (cfg.MAINTENANCE) {
-    await replyToComment(comment.id, message.MAINTENANCE_ORG, cfg);
+  // Lock atomico per evitare doppie esecuzioni concorrenti tra create e update
+  const locked = await acquireCommentLock(commentId);
+  if (!locked) {
     return;
   }
 
-  const body = (comment.body ?? '').trim();
-  for (const reg of COMMAND_REGEXES) {
-    const matches = reg.exec(body);
-    if (!matches) continue;
-
-    const cmdWord = matches[0].trim().split(/\s+/)[0].slice(1).toLowerCase();
-    const arg1 = matches[1];
-    const arg2 = matches[2];
-
-    switch (cmdWord) {
-      case 'ignora':
+  try {
+    // 1. Commento root sotto al post: avvisa gentilmente se contiene un comando noto
+    if (!input.parentId || !input.parentId.startsWith('t1_')) {
+      if (!isLikelyRootBotCommand(trimmedBody)) {
         return;
+      }
+      if (cfg.CLOSED || cfg.MAINTENANCE || !cfg.POST_TO_REDDIT) {
+        return;
+      }
+      const prevState = await getCommentState(commentId);
+      if (prevState) {
+        return;
+      }
+      const buyable = await getBuyable(postId);
+      if (!buyable || !buyable.response || buyable.response === '0') {
+        return;
+      }
+      const allowed = await canSendRootWarning(postId, authorName);
+      if (!allowed) {
+        return;
+      }
+
+      const subredditName = cfg.SUBREDDITS[0] || 'BancaDelMeme';
+      const pinnedUrl = `/r/${subredditName}/comments/${postId}/_/${buyable.response}`;
+      const replyId = await replyOrEditBotComment(
+        commentId,
+        message.rootCommandWarning(pinnedUrl),
+        cfg
+      );
+      await saveCommentState(commentId, {
+        status: 'ok',
+        replyId,
+        attempts: 1,
+        lastReplyKind: 'root_warn',
+      });
+      return;
+    }
+
+    // 2. Risposta a un commento: verifica che il genitore appartenga al bot
+    const parentComment = await reddit
+      .getCommentById(toFullCommentId(input.parentId))
+      .catch(() => null);
+    if (
+      !parentComment ||
+      (appUsername &&
+        parentComment.authorName.toLowerCase() !== appUsername.toLowerCase())
+    ) {
+      return;
+    }
+
+    // Controllo stato anti-abuso per commenti già elaborati / troppi edit
+    const prevState: CommentStateRecord | null = await getCommentState(commentId);
+    if (prevState?.status === 'ok') {
+      return;
+    }
+    if (prevState && prevState.attempts >= 3) {
+      return;
+    }
+
+    const respond = async (
+      text: string,
+      status: 'ok' | 'error',
+      replyKind: string
+    ): Promise<string> => {
+      if (
+        prevState &&
+        replyKind === 'unknown' &&
+        prevState.lastReplyKind === 'unknown' &&
+        prevState.replyId !== '0'
+      ) {
+        await saveCommentState(commentId, {
+          status,
+          replyId: prevState.replyId,
+          attempts: prevState.attempts + 1,
+          lastReplyKind: replyKind,
+        });
+        return prevState.replyId;
+      }
+      const replyId = await replyOrEditBotComment(
+        commentId,
+        text,
+        cfg,
+        prevState?.replyId
+      );
+      await saveCommentState(commentId, {
+        status,
+        replyId,
+        attempts: (prevState?.attempts ?? 0) + 1,
+        lastReplyKind: replyKind,
+      });
+      return replyId;
+    };
+
+    if (cfg.MAINTENANCE) {
+      await respond(message.MAINTENANCE_ORG, 'error', 'maintenance');
+      return;
+    }
+
+    const cmd = parseCommand(trimmedBody);
+    if (!cmd) {
+      await respond(message.cmdSconosciuto(), 'error', 'unknown');
+      return;
+    }
+
+    switch (cmd.kind) {
+      case 'ignora': {
+        await saveCommentState(commentId, {
+          status: 'ok',
+          replyId: prevState?.replyId ?? '0',
+          attempts: (prevState?.attempts ?? 0) + 1,
+          lastReplyKind: 'ignora',
+        });
+        return;
+      }
 
       case 'aiuto': {
-        if (!arg1) {
-          await replyToComment(comment.id, message.HELP_ORG, cfg);
+        if (!cmd.topic) {
+          await respond(message.HELP_ORG, 'ok', 'aiuto');
           return;
         }
-        const key = arg1.trim().toLowerCase();
+        const rawKey = cmd.topic.trim().toLowerCase();
+        const key = HELP_ALIASES[rawKey] ?? rawKey;
         const helpMsg =
           `COMMAND \`!${key}\`` +
           (helpDict[key] ??
             'Comando non trovato, assicurati di averlo scritto correttamente.');
-        await replyToComment(comment.id, helpMsg, cfg);
+        await respond(helpMsg, 'ok', 'aiuto_topic');
         return;
       }
 
       case 'mercato': {
         const stats = await getMarketStats();
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyMarket(
             stats.activeCount,
             stats.totalBalance,
             stats.investedSum
           ),
-          cfg
+          'ok',
+          'mercato'
         );
         return;
       }
 
       case 'top': {
         const leaders = await getTopInvestors(5);
-        await replyToComment(comment.id, message.modifyTop(leaders), cfg);
+        await respond(message.modifyTop(leaders), 'ok', 'top');
         return;
       }
 
-      case 'create':
       case 'crea': {
         const existing = await getInvestor(authorName);
         if (existing) {
-          await replyToComment(comment.id, message.CREATE_EXISTS_ORG, cfg);
+          await respond(message.CREATE_EXISTS_ORG, 'ok', 'crea_exists');
           return;
         }
         await createInvestor(authorName, cfg.STARTING_BALANCE);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyCreate(authorName, cfg.STARTING_BALANCE),
-          cfg
+          'ok',
+          'crea'
         );
         return;
       }
 
-      case 'investi':
-      case 'invest': {
-        const investor = await ensureInvestor(authorName, comment.id, cfg);
-        await executeInvest(investor, event, cfg, arg1, arg2);
+      case 'investi': {
+        const investor = await ensureInvestor(authorName, commentId, cfg);
+        await executeInvest(
+          investor,
+          commentId,
+          postId,
+          createdAtSec,
+          cfg,
+          cmd.rawAmount,
+          cmd.rawSuffix,
+          respond
+        );
         return;
       }
 
       case 'investitutto': {
-        const investor = await ensureInvestor(authorName, comment.id, cfg);
+        const investor = await ensureInvestor(authorName, commentId, cfg);
         await executeInvest(
           investor,
-          event,
+          commentId,
+          postId,
+          createdAtSec,
           cfg,
           String(investor.balance),
-          undefined
+          undefined,
+          respond
         );
         return;
       }
 
       case 'saldo': {
-        const investor = await ensureInvestor(authorName, comment.id, cfg);
+        const investor = await ensureInvestor(authorName, commentId, cfg);
         const netWorth = await getInvestorNetworth(authorName);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyBalance(investor.balance, netWorth),
-          cfg
+          'ok',
+          'saldo'
         );
         return;
       }
 
       case 'bancarotta': {
-        const investor = await ensureInvestor(authorName, comment.id, cfg);
+        const investor = await ensureInvestor(authorName, commentId, cfg);
         if (investor.balance >= cfg.STARTING_BALANCE * 0.5) {
-          await replyToComment(
-            comment.id,
+          await respond(
             message.modifyBrokeMoney(investor.balance),
-            cfg
+            'ok',
+            'bancarotta_rich'
           );
           return;
         }
         const active = await getActiveInvestmentsForUser(authorName);
         if (active.length > 0) {
-          await replyToComment(
-            comment.id,
+          await respond(
             message.modifyBrokeActive(active.length),
-            cfg
+            'ok',
+            'bancarotta_active'
           );
           return;
         }
         investor.balance = Math.floor(cfg.STARTING_BALANCE * 0.9);
         investor.broke += 1;
         await saveInvestor(investor);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyBroke(investor.broke, cfg.STARTING_BALANCE),
-          cfg
+          'ok',
+          'bancarotta'
         );
         return;
       }
 
       case 'attivi': {
-        await ensureInvestor(authorName, comment.id, cfg);
+        await ensureInvestor(authorName, commentId, cfg);
         const active = await getActiveInvestmentsForUser(authorName);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyActive(active, cfg.INVESTMENT_DURATION),
-          cfg
+          'ok',
+          'attivi'
         );
         return;
       }
 
       case 'template': {
-        const postId = normalizePostId(comment.postId);
-        const post = await reddit.getPostById(toFullPostId(comment.postId));
+        const safeUrl = normalizeTemplateUrl(cmd.rawUrl);
+        if (!safeUrl) {
+          await respond(message.cmdSconosciuto(), 'error', 'template_bad_url');
+          return;
+        }
+        const post = await reddit.getPostById(toFullPostId(postId));
         if (post.authorName !== authorName) {
-          await replyToComment(comment.id, message.TEMPLATE_NOT_OP, cfg);
+          await respond(message.TEMPLATE_NOT_OP, 'ok', 'template_not_op');
           return;
         }
         if (!parentComment.isStickied()) {
-          await replyToComment(comment.id, message.TEMPLATE_NOT_STICKY, cfg);
+          await respond(
+            message.TEMPLATE_NOT_STICKY,
+            'ok',
+            'template_not_sticky'
+          );
           return;
         }
         const alreadySet = await redis.get(KEYS.templateDone(postId));
         if (parentComment.edited || alreadySet === '1') {
-          await replyToComment(comment.id, message.TEMPLATE_ALREADY_DONE, cfg);
+          await respond(
+            message.TEMPLATE_ALREADY_DONE,
+            'ok',
+            'template_already_done'
+          );
           return;
         }
         const editedResponse =
-          message.modifyTemplateOp(arg1, `u/${authorName}`) +
+          message.modifyTemplateOp(safeUrl, `u/${authorName}`) +
           message.INVEST_PLACE_HERE_NO_FEE;
         if (cfg.POST_TO_REDDIT) {
           await parentComment.edit({ text: editedResponse });
         }
         await redis.set(KEYS.templateDone(postId), '1');
-        await replyToComment(comment.id, message.TEMPLATE_SUCCESS, cfg);
+        await respond(message.TEMPLATE_SUCCESS, 'ok', 'template');
         return;
       }
 
       case 'versione': {
         const deployDate = await getDeployDate(redis);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifyDeployVersion(deployDate),
-          cfg
+          'ok',
+          'versione'
         );
         return;
       }
 
       case 'vendi': {
         if (cfg.CLOSED) {
-          await replyToComment(comment.id, message.CLOSED_ORG, cfg);
+          await respond(message.CLOSED_ORG, 'ok', 'closed');
           return;
         }
-        await ensureInvestor(authorName, comment.id, cfg);
-        const postId = normalizePostId(comment.postId);
-        const post = await reddit.getPostById(toFullPostId(comment.postId));
+        await ensureInvestor(authorName, commentId, cfg);
+        const post = await reddit.getPostById(toFullPostId(postId));
         const allForPost = await getPostInvestments(postId);
         const activeUserPostInvs = allForPost
           .filter((i) => !i.done && i.name === authorName)
@@ -334,60 +726,127 @@ export async function handleCommentCreate(
           await saveInvestment(inv);
         }
         await refreshLeaderboardScore(authorName);
-        await replyToComment(
-          comment.id,
+        await respond(
           message.modifySellInvestment(activeUserPostInvs.length, taxes),
-          cfg
+          'ok',
+          'vendi'
         );
         return;
       }
 
       case 'rimuovi': {
         if (!cfg.ADMIN_ACCOUNTS.includes(authorName)) {
-          await replyToComment(comment.id, message.cmdSconosciuto(), cfg);
+          await respond(message.cmdSconosciuto(), 'ok', 'rimuovi_unauth');
           return;
         }
-        const post = await reddit.getPostById(toFullPostId(comment.postId));
+        const post = await reddit.getPostById(toFullPostId(postId));
         const subName = post.subredditName;
         let extra: string | undefined;
         const rules = await reddit
           .getSubredditRemovalReasons(subName)
           .catch(() => []);
-        const idx = Number(arg1) - 1;
+        const idx = Number(cmd.rule) - 1;
         if (rules[idx]?.message) {
           extra = rules[idx].message;
         }
         if (cfg.POST_TO_REDDIT) {
           const modReply = await reddit.submitComment({
             id: post.id,
-            text: message.rimozione(arg1, extra),
+            text: message.rimozione(cmd.rule, extra),
           });
           await post.remove();
           await deleteTelegramMessageForPost(post.id, cfg, 'cmd-rimuovi');
           const cmdComment = await reddit.getCommentById(
-            toFullCommentId(comment.id)
+            toFullCommentId(commentId)
           );
           await cmdComment.remove();
           await modReply.lock();
         }
+        await saveCommentState(commentId, {
+          status: 'ok',
+          replyId: prevState?.replyId ?? '0',
+          attempts: (prevState?.attempts ?? 0) + 1,
+          lastReplyKind: 'rimuovi',
+        });
         return;
       }
     }
+  } finally {
+    await releaseCommentLock(commentId);
   }
+}
 
-  await replyToComment(comment.id, message.cmdSconosciuto(), cfg);
+export async function handleCommentCreate(
+  event: OnCommentCreateRequest,
+  cfg: BotConfig
+): Promise<void> {
+  const comment = event.comment;
+  const authorName = event.author?.name;
+  if (!comment || !authorName) return;
+
+  await processCommentEvent(
+    {
+      commentId: comment.id,
+      parentId: comment.parentId,
+      postId: comment.postId,
+      authorName,
+      body: comment.body ?? '',
+      createdAt: comment.createdAt,
+      deleted: comment.deleted,
+      spam: comment.spam,
+      isUpdate: false,
+    },
+    cfg
+  );
+}
+
+export async function handleCommentUpdate(
+  event: OnCommentUpdateRequest,
+  cfg: BotConfig
+): Promise<void> {
+  const comment = event.comment;
+  const authorName = event.author?.name ?? comment?.author;
+  if (!comment || !authorName) return;
+
+  await processCommentEvent(
+    {
+      commentId: comment.id,
+      parentId: comment.parentId,
+      postId: comment.postId,
+      authorName,
+      body: comment.body ?? '',
+      createdAt: comment.createdAt,
+      deleted: comment.deleted,
+      spam: comment.spam,
+      isUpdate: true,
+      previousBody: event.previousBody,
+    },
+    cfg
+  );
 }
 
 async function executeInvest(
   investor: InvestorRecord,
-  event: OnCommentCreateRequest,
+  commentId: string,
+  postId: string,
+  commentCreatedAtSec: number,
   cfg: BotConfig,
   rawAmount: string,
-  rawSuffix?: string
+  rawSuffix: string | undefined,
+  respond: (
+    text: string,
+    status: 'ok' | 'error',
+    replyKind: string
+  ) => Promise<string>
 ): Promise<void> {
-  const comment = event.comment!;
   if (cfg.CLOSED) {
-    await replyToComment(comment.id, message.CLOSED_ORG, cfg);
+    await respond(message.CLOSED_ORG, 'ok', 'closed');
+    return;
+  }
+
+  const parsedValue = parseLocalizedNumber(rawAmount);
+  if (parsedValue === null) {
+    await respond(message.cmdSconosciuto(), 'error', 'invest_syntax');
     return;
   }
 
@@ -396,50 +855,69 @@ async function executeInvest(
   let amount = 0;
 
   if (mult === '%') {
-    const pct = Number.parseInt(rawAmount, 10);
-    if (Number.isNaN(pct)) return;
-    amount = Math.floor(investor.balance * (pct / 100));
+    if (parsedValue > 100) {
+      await respond(
+        message.modifyInsuff(investor.balance),
+        'error',
+        'invest_insuff'
+      );
+      return;
+    }
+    amount = Math.floor(investor.balance * (parsedValue / 100));
   } else {
-    const parsed = Number.parseInt(rawAmount.replace(/,/g, ''), 10);
-    if (Number.isNaN(parsed)) return;
-    amount = parsed * mult;
+    const rawProduct = parsedValue * mult;
+    if (!Number.isFinite(rawProduct)) {
+      await respond(
+        message.modifyInsuff(investor.balance),
+        'error',
+        'invest_insuff'
+      );
+      return;
+    }
+    amount = Math.floor(rawProduct);
   }
 
   const minim = Math.floor(investor.balance / 100);
   if (amount < minim || amount < 100) {
-    await replyToComment(comment.id, message.modifyMinInvest(minim), cfg);
+    await respond(message.modifyMinInvest(minim), 'error', 'invest_min');
     return;
   }
 
   const newBalance = investor.balance - amount;
   if (newBalance < 0) {
-    await replyToComment(comment.id, message.modifyInsuff(investor.balance), cfg);
+    await respond(
+      message.modifyInsuff(investor.balance),
+      'error',
+      'invest_insuff'
+    );
     return;
   }
 
-  const post = await reddit.getPostById(toFullPostId(comment.postId));
+  const post = await reddit.getPostById(toFullPostId(postId));
   const upvotesNow = Math.max(1, Math.trunc(post.score));
-  const commentSec = Math.floor(new Date(comment.createdAt).getTime() / 1000);
   const postSec = Math.floor(post.createdAt.getTime() / 1000);
-  const deltatime = Math.min(Math.floor((commentSec - postSec) / 60), 60);
+  const deltatime = Math.min(
+    Math.floor((commentCreatedAtSec - postSec) / 60),
+    60
+  );
 
-  const responseId = await replyToComment(
-    comment.id,
+  const responseId = await respond(
     message.modifyInvest(
       amount,
       upvotesNow,
       newBalance,
       cfg.INVESTMENT_DURATION
     ),
-    cfg
+    'ok',
+    'invest_ok'
   );
 
   investor.balance = newBalance;
   await createInvestment({
-    post: normalizePostId(comment.postId),
+    post: postId,
     upvotes: upvotesNow,
     deltatime,
-    comment: normalizeCommentId(comment.id),
+    comment: commentId,
     name: investor.name,
     amount,
     time: Math.floor(Date.now() / 1000),

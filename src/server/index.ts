@@ -11,6 +11,7 @@ import type {
   FormRequest,
   MenuItemRequest,
   OnCommentCreateRequest,
+  OnCommentUpdateRequest,
   OnModActionRequest,
   OnPostCreateRequest,
   OnPostDeleteRequest,
@@ -22,7 +23,10 @@ import {
   cleanupInvestmentCommentIfModPost,
   handlePostCreate,
 } from './submitter.js';
-import { handleCommentCreate } from './comment_worker.js';
+import {
+  handleCommentCreate,
+  handleCommentUpdate,
+} from './comment_worker.js';
 import { processMatureInvestments } from './calculator.js';
 import { processMatureBuyables } from './buyabler.js';
 import {
@@ -120,6 +124,16 @@ const server = createServer(async (req, res) => {
         const cfg = await getBotConfig();
         await ensureDeployDate(redis);
         await handleCommentCreate(event, cfg);
+        const resp: TriggerResponse = {};
+        sendJson(res, 200, resp);
+        return;
+      }
+
+      case '/internal/triggers/on-comment-update': {
+        const event = await readJsonBody<OnCommentUpdateRequest>(req);
+        const cfg = await getBotConfig();
+        await ensureDeployDate(redis);
+        await handleCommentUpdate(event, cfg);
         const resp: TriggerResponse = {};
         sendJson(res, 200, resp);
         return;

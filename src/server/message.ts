@@ -121,7 +121,7 @@ Ecco una lista di tutti i comandi che funzionano con me:
 - \`!crea\` - Crea un conto di investimento
 - \`!aiuto\` - Mostra questo messaggio
 - \`!investi <quantità>\` - Permette di investire i propri Mem€
-- \`!investitutto\` - Permette di investire tutti i propri Mem€
+- \`!investitutto\` / \`!investi tutto\` - Permette di investire tutti i propri Mem€
 - \`!mercato\` - Mostra il MeMercato Azionario attuale
 - \`!top\` - Mostra i migliori investitori
 - \`!vendi\` - Chiude in anticipo gli investimenti in quel topic (con penalità)
@@ -279,4 +279,13 @@ export function rimozione(rule: string, extra?: string): string {
   return `Il tuo post è stato rimosso
 perché non rispetta la regola ${rule}${extraStr}.
 Controlla [le regole](/r/BancaDelMeme/about/rules/), sono poche ma importanti.  Se hai dubbi [contattaci](/message/compose/?to=/r/BancaDelMeme).`;
+}
+
+export function rootCommandWarning(pinnedCommentUrl?: string): string {
+  const linkPart = pinnedCommentUrl
+    ? ` ([clicca qui](${pinnedCommentUrl}))`
+    : '';
+  return `Per far leggere i comandi al bot devi **rispondere direttamente al mio commento fissato in alto**${linkPart}, non commentando direttamente sotto al post.
+
+*(Modificare questo commento non lo sposterà sotto al commento fissato: scrivi una nuova risposta lì).*`;
 }
